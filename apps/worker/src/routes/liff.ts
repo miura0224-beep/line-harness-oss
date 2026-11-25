@@ -759,6 +759,23 @@ liffRoutes.get('/auth/callback', async (c) => {
       statusMessage: null,
     });
 
+    // 流入経路の ref は、friend 行ができた直後に書く。
+    // follow Webhook は friends.ref_code を見て「上書きモードか」を判定するため、
+    // ここが遅いと Webhook が ref 未設定のまま既定の友だち追加シナリオを流してしまう
+    // （2026-11-25: Meta広告経由の友だちに既定ファネルが二重配信された原因）。
+    // 後続の attribution ブロックでも同じ UPDATE を行うが、どちらも
+    // `WHERE ref_code IS NULL` なので first-touch の意味は変わらない。
+    if (ref && !ref.startsWith('xh:')) {
+      try {
+        await db
+          .prepare(`UPDATE friends SET ref_code = ? WHERE id = ? AND ref_code IS NULL`)
+          .bind(ref, friend.id)
+          .run();
+      } catch (err) {
+        console.error('early ref_code write failed (non-blocking):', err);
+      }
+    }
+
     // IG cross-platform UUID linkage (OAuth path — new friends & returning users
     // going through /auth/callback). Existing friends who bypass OAuth hit the
     // same helper from /api/liff/link and /api/liff/send-form-link.
@@ -888,6 +905,41 @@ liffRoutes.get('/auth/callback', async (c) => {
       ref && !ref.startsWith('xh:') ? await getEntryRouteByRefCode(db, ref) : null;
     const runAccountScenariosLiff =
       !referralRouteForOverride || referralRouteForOverride.run_account_friend_add_scenarios !== 0;
+
+    // 上書きモードでは、follow Webhook が一瞬先に登録してしまった既定の
+    // 友だち追加シナリオを取り消す。ref の書き込みと Webhook の判定は
+    // どちらが先に走るか保証がないため、時間を延ばすだけでは塞げない。
+    // 直近10分の登録だけを対象にして、昔から走っている配信は触らない。
+    if (!runAccountScenariosLiff) {
+      try {
+        const cutoff = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+        const cancelled = await db
+          .prepare(
+            `UPDATE friend_scenarios
+                SET status = 'completed', next_delivery_at = NULL, updated_at = ?
+              WHERE friend_id = ?
+                AND status != 'completed'
+                AND scenario_id <> ?
+                AND julianday(started_at) >= julianday(?)
+                AND scenario_id IN (SELECT id FROM scenarios WHERE trigger_type = 'friend_add')`,
+          )
+          .bind(jstNow(), friend.id, referralRouteForOverride?.scenario_id ?? '', cutoff)
+          .run();
+        const n = cancelled.meta?.changes ?? 0;
+        if (n > 0) {
+          console.log(
+            JSON.stringify({
+              event: 'entry_route_override_cancelled_default_scenarios',
+              friendId: friend.id,
+              refCode: ref,
+              cancelled: n,
+            }),
+          );
+        }
+      } catch (err) {
+        console.error('override cleanup failed (non-blocking):', err);
+      }
+    }
 
     try {
       // Resolve which account this friend belongs to

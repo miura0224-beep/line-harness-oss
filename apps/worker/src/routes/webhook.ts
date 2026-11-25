@@ -240,8 +240,12 @@ async function handleEvent(
     const { getFriendById } = await import('@line-crm/db');
     let friendRefCode = (friend as { ref_code?: string | null }).ref_code ?? null;
     if (!friendRefCode) {
-      for (let attempt = 0; attempt < 5; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
+      // 12 x 250ms = 3秒。/auth/callback は friend 行を作ってから ref を書くまでに
+      // プロフィール取得・ユーザー作成などを挟むため、1秒では足りず既定シナリオが
+      // 流れてしまっていた（2026-11-25）。取りこぼしても /auth/callback 側が
+      // 上書きモードの登録を取り消すので、ここは「ほぼ勝てる」程度で十分。
+      for (let attempt = 0; attempt < 12; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
         const refreshed = await getFriendById(db, friend.id);
         const refreshedRef = (refreshed as { ref_code?: string | null } | null)?.ref_code ?? null;
         if (refreshedRef) {

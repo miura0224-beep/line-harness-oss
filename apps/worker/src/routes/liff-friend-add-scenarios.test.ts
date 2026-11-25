@@ -54,13 +54,19 @@ const worker = (await import('../index.js')).default;
 
 // No-op prepared statement chain; the callback's raw UPDATE/SELECT statements
 // don't matter for the delegation assertions.
+// 実行されたSQLを記録する。上書きモードの「既定シナリオ取り消し」は
+// enrollFriendInScenario を呼ばない経路なので、SQLを見ないと検証できない。
+const executedSql: Array<{ sql: string; binds: unknown[] }> = [];
 const DB = {
-  prepare: () => ({
-    bind: () => ({
-      run: async () => ({ meta: { changes: 0 } }),
-      first: async () => null,
-      all: async () => ({ results: [] }),
-    }),
+  prepare: (sql: string) => ({
+    bind: (...binds: unknown[]) => {
+      executedSql.push({ sql, binds });
+      return {
+        run: async () => ({ meta: { changes: 0 } }),
+        first: async () => null,
+        all: async () => ({ results: [] }),
+      };
+    },
   }),
 } as unknown as D1Database;
 
@@ -123,6 +129,7 @@ const ENROLLMENT = { id: 'fs-1', current_step_order: -1 };
 
 beforeEach(() => {
   vi.clearAllMocks();
+  executedSql.length = 0;
   installFetchMock();
   pushImmediateFirstStep.mockResolvedValue(true);
   dbMocks.getFriendByLineUserId.mockResolvedValue(null); // brand-new friend
@@ -194,6 +201,48 @@ describe('GET /auth/callback — friend_add auto-enroll delegates to pushImmedia
 
     expect(dbMocks.enrollFriendInScenario).not.toHaveBeenCalled();
     expect(pushImmediateFirstStep).not.toHaveBeenCalled();
+  });
+
+  // follow Webhook が一瞬先に既定シナリオへ登録してしまう競合があるため、
+  // 上書きモードでは「登録しない」だけでは足りず、登録済みを取り消す必要がある。
+  it('上書きモードでは、Webhookが先に登録した既定シナリオを取り消す', async () => {
+    dbMocks.getEntryRouteByRefCode.mockResolvedValue({
+      id: 'er-1',
+      run_account_friend_add_scenarios: 0,
+      tag_id: null,
+      scenario_id: 'scn-route',
+      tracked_link_id: null,
+    });
+
+    await callback({ ref: 'r-override' });
+
+    const cancel = executedSql.find(
+      (q) => /UPDATE friend_scenarios/.test(q.sql) && /trigger_type = 'friend_add'/.test(q.sql),
+    );
+    expect(cancel).toBeDefined();
+    // 経路自身のシナリオは取り消さない
+    expect(cancel!.binds).toContain('scn-route');
+    expect(cancel!.sql).toMatch(/status\s*=\s*'completed'/);
+    expect(cancel!.sql).toMatch(/next_delivery_at\s*=\s*NULL/);
+    // 昔から走っている配信を巻き込まないよう、時間で絞っている
+    expect(cancel!.sql).toMatch(/julianday\(started_at\)/);
+  });
+
+  it('上書きモードでないときは、既定シナリオを取り消さない', async () => {
+    dbMocks.getEntryRouteByRefCode.mockResolvedValue({
+      id: 'er-2',
+      run_account_friend_add_scenarios: 1,
+      tag_id: null,
+      scenario_id: null,
+      tracked_link_id: null,
+    });
+
+    await callback({ ref: 'r-normal' });
+
+    const cancel = executedSql.find(
+      (q) => /UPDATE friend_scenarios/.test(q.sql) && /trigger_type = 'friend_add'/.test(q.sql),
+    );
+    expect(cancel).toBeUndefined();
   });
 
   it('account-scoped: enrolls only matching-account scenarios and forwards accountChannelId', async () => {
