@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
-import worker,{chatMessage,chatBody,verifySignature,deliver,reconcile,flush,messagePayload} from './worker.mjs';
+import worker,{chatMessage,chatBody,verifySignature,deliver,reconcile,flush,messagePayload,topicPath} from './worker.mjs';
 const accepted=()=>Response.json({name:'spaces/TEST/messages/1'});
 const envConfig={LINE_ACCOUNT_ID:'bridge',ACCOUNT_LABEL:'塾生LINE',CHAT_URL:'https://example.com/chats',HARNESS_WEBHOOK_SECRET:'test-secret',GOOGLE_CHAT_WEBHOOK_URL:'https://chat.googleapis.com/v1/spaces/TEST/messages?key=k&token=t'};
 function db(){
@@ -128,4 +128,56 @@ test('a second account uses its own outbox, skips text, and starts from START_AF
  assert.equal(DB.sql.prepare('SELECT count(*) n FROM bridge_official_deliveries').get().n,2);
  assert.equal(DB.sql.prepare('SELECT count(*) n FROM bridge_slack_deliveries').get().n,0);
  await assert.rejects(reconcile({...env,OUTBOX_TABLE:'x; DROP TABLE friends'}),/Invalid outbox table/);
+});
+
+function summaryDb(){
+ const DB=db();DB.sql.exec("ALTER TABLE messages_log ADD COLUMN source TEXT; INSERT INTO friends VALUES('f1','保護者A','bridge'),('f2','保護者B','bridge')");
+ DB.batch=async list=>{DB.sql.exec('BEGIN');try{for(const x of list) await x.run();DB.sql.exec('COMMIT');}catch(e){DB.sql.exec('ROLLBACK');throw e;}};
+ let n=0;
+ const add=(time,content,source='user',friend='f1',type='text')=>DB.sql.prepare('INSERT INTO messages_log VALUES(?,?,?,?,?,?,?,?)').run('m'+(++n),friend,'incoming',type,content,'2026-12-21T'+time+'.000+09:00','bridge',source);
+ const env={...envConfig,DB,SUMMARY:'1'},run=time=>reconcile(env,Date.parse('2026-12-21T'+time+'+09:00'));
+ const posts=async()=>{const out=[];await flush(env,async(_u,o)=>{out.push(JSON.parse(o.body).text);return accepted()},async()=>{});return out};
+ return {DB,add,run,posts};
+}
+const MENU='事務局に連絡したいことがあります';
+test('summary: taps are silent, topic and several messages become one post',async()=>{
+ const x=summaryDb();
+ x.add('18:00:00',MENU);x.add('18:00:10','【用件】講座の欠席・録画','postback');
+ assert.equal(await x.run('18:00:30'),0);
+ x.add('18:00:40','【用件】講座：読書と対話','postback');
+ x.add('18:01:00','山田太郎です');x.add('18:02:00','明日は欠席します');x.add('18:02:30','{}','user','f1','image');
+ assert.equal(await x.run('18:03:00'),0);
+ assert.equal(await x.run('18:05:31'),1);
+ const [text,...rest]=await x.posts();assert.equal(rest.length,0);
+ assert.match(text,/用件：講座の欠席・録画 → 講座：読書と対話\n\n山田太郎です\n\n明日は欠席します\n\n\[画像\]/);
+ assert.equal(await x.run('19:30:00'),0);assert.deepEqual(await x.posts(),[]);
+ x.add('19:40:00','ありがとうございました');
+ assert.equal(await x.run('19:43:00'),1);
+ assert.ok(!(await x.posts())[0].includes('用件：'));
+});
+test('summary: a message without the menu is still posted, people are never mixed, long writers are not held forever',async()=>{
+ const x=summaryDb();
+ x.add('18:00:00','Aの質問');x.add('18:00:05','Bの質問','user','f2');
+ assert.equal(await x.run('18:04:00'),2);
+ const out=await x.posts();assert.equal(out.length,2);
+ assert.ok(out.every(t=>/Aの質問/.test(t)!==/Bの質問/.test(t)));
+ for(let i=0;i<6;i++) x.add('19:'+String(i*2).padStart(2,'0')+':00','続き'+i);
+ assert.equal(await x.run('19:10:30'),1);
+});
+test('summary: attendance buttons and unfinished taps are not posted',async()=>{
+ const x=summaryDb();
+ x.add('18:00:00','bs_rsvp:abc:yes','postback');x.add('18:01:00',MENU);x.add('18:01:10','【用件】不具合：生徒のログイン','postback');
+ assert.equal(await x.run('20:00:00'),0);assert.deepEqual(await x.posts(),[]);
+});
+test('summary: leaving without a follow-up is reported once after 30 minutes, with a follow-up it is one normal post',async()=>{
+ const x=summaryDb();
+ x.add('18:00:00',MENU);x.add('18:00:10','【用件】お支払い・プラン変更・退会','postback');x.add('18:00:20','【用件】手続き：退会・休会','postback');x.add('18:00:30','【用件】退会：手続きへ進む','postback');
+ assert.equal(await x.run('18:20:00'),0);
+ assert.equal(await x.run('18:31:00'),1);
+ assert.match((await x.posts())[0],/手続き：退会・休会 → 退会：手続きへ進む[\s\S]*お声がけ/);
+ assert.equal(await x.run('19:31:00'),0);
+ x.add('20:00:00',MENU,'user','f2');x.add('20:00:20','【用件】手続き：退会・休会','postback','f2');x.add('20:01:00','山田です。1月末で退会します','user','f2');
+ assert.equal(await x.run('20:04:10'),1);
+ assert.match((await x.posts())[0],/用件：手続き：退会・休会\n\n山田です/);
+ assert.equal(await x.run('21:00:00'),0);
 });

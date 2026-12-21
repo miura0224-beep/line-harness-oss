@@ -82,10 +82,81 @@ export function messagePayload(row, env) {
     backfill: Boolean(env.BACKFILL_BEFORE && row.created_at < env.BACKFILL_BEFORE),
     data:{friendId:row.friend_id,eventData:{text}}};
 }
-export async function reconcile(env) {
+// --- Summary mode (SUMMARY=1) -------------------------------------------------
+// The student LINE has a branching menu. Every tap is an incoming record, so notifying each one
+// floods the staff space. In this mode one post is made per inquiry: the chosen topic plus all
+// messages the person wrote, once they have stopped writing for a moment.
+const MENU_TEXT='事務局に連絡したいことがあります';
+const TOPIC='【用件】';
+const QUIET_MS=3*60000, MAX_WAIT_MS=10*60000, LEAVE_WAIT_MS=30*60000, TOPIC_WINDOW_MS=24*3600000;
+const at=value=>new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(value)?value:value+'+09:00').valueOf();
+const isTap=row=>row.content===MENU_TEXT||(row.source==='postback'&&row.content.startsWith(TOPIC));
+const isLeaving=row=>/^【用件】(手続き：退会|退会)/.test(row.content);
+// Topics chosen since the menu was last opened, and not already used by an earlier message.
+export function topicPath(history, until) {
+  let path=[];
+  for(const row of history){
+    if(at(row.created_at)>until) break;
+    if(row.content===MENU_TEXT) path=[];
+    else if(isTap(row)) path.push({text:row.content.slice(TOPIC.length),time:at(row.created_at)});
+    else if(row.source!=='postback') path=[];
+  }
+  return path.filter(x=>until-x.time<=TOPIC_WINDOW_MS).map(x=>x.text).join(' → ');
+}
+async function reconcileSummary(env, now) {
+  const rows=(await env.DB.prepare(`SELECT m.id,m.friend_id,m.message_type,m.content,m.source,m.created_at,f.display_name
+    FROM messages_log m JOIN friends f ON f.id=m.friend_id
+    WHERE m.direction='incoming' AND f.line_account_id=?
+      AND (m.line_account_id IS NULL OR m.line_account_id=?)
+      AND m.created_at>=?
+      AND NOT EXISTS (SELECT 1 FROM ${table(env)} d WHERE d.event_key='message:'||m.id)
+    ORDER BY m.created_at,m.id LIMIT 200`).bind(env.LINE_ACCOUNT_ID,env.LINE_ACCOUNT_ID,env.START_AFTER||'').all()).results;
+  const people=new Map();
+  for(const row of rows) people.set(row.friend_id,[...(people.get(row.friend_id)||[]),row]);
+  let queued=0;
+  const save=(row,status,payload)=>env.DB.prepare("INSERT OR IGNORE INTO "+table(env)+"(event_key,payload,status,updated_at) VALUES (?,?,?,?)")
+    .bind('message:'+row.id,payload,status,now);
+  for(const list of people.values()){
+    const written=list.filter(row=>!isTap(row)&&row.source!=='postback');
+    const taps=list.filter(isTap);
+    // Other button data (e.g. attendance answers) is stored in its own screen, not posted here.
+    const done=list.filter(row=>row.source==='postback'&&!isTap(row));
+    let carrier=null,text='';
+    const history=async()=>(await env.DB.prepare("SELECT content,source,created_at FROM messages_log WHERE friend_id=? AND direction='incoming' AND created_at<=? ORDER BY created_at DESC,id DESC LIMIT 40")
+      .bind(list[0].friend_id,list.at(-1).created_at).all()).results.reverse();
+    if(written.length){
+      const quiet=now-at(written.at(-1).created_at)>=QUIET_MS, waited=now-at(written[0].created_at)>=MAX_WAIT_MS;
+      if(quiet||waited){
+        carrier=written.at(-1);
+        const topic=topicPath((await history()).filter(row=>at(row.created_at)<=at(written[0].created_at)&&(isTap(row)||row.source==='postback'||at(row.created_at)<at(written[0].created_at))),at(written[0].created_at));
+        text=(topic?'用件：'+topic+'\n\n':'')+written.map(row=>messagePayload(row,env).data.eventData.text).join('\n\n');
+        done.push(...taps,...written);
+      }
+    } else if(taps.length){
+      const last=taps.at(-1);
+      if(!isLeaving(last)) done.push(...taps);
+      else if(now-at(last.created_at)>=LEAVE_WAIT_MS){
+        carrier=last;
+        text='用件：'+topicPath(await history(),at(last.created_at))+'\n\n退会・休会を選んだあと、続きのメッセージが届いていません。事務局からお声がけください。';
+        done.push(...taps);
+      }
+    }
+    const writes=[];
+    if(carrier){
+      const payload=messagePayload({...carrier,message_type:'text',content:text},env);
+      writes.push(save(carrier,'pending',JSON.stringify(chatMessage(payload,carrier,env))));
+      queued++;
+    }
+    for(const row of done) if(row!==carrier) writes.push(save(row,'merged',null));
+    if(writes.length) await env.DB.batch(writes);
+  }
+  return queued;
+}
+export async function reconcile(env, now=Date.now()) {
   // Keep message-ID receipts permanently: pruning would replay old messages.
   // Explicit message ownership wins; legacy incoming records have only friend ownership.
   await ensureTable(env);
+  if(env.SUMMARY==='1') return reconcileSummary(env, now);
   // ONLY_NON_TEXT: text is already notified elsewhere, so only attachments, stickers etc. are picked up.
   // START_AFTER: a newly added account starts from this time instead of replaying its whole history.
   const rows=await env.DB.prepare(`SELECT m.id,m.friend_id,m.message_type,m.content,m.created_at,f.display_name
